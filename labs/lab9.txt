@@ -1,0 +1,569 @@
+﻿Lab : Single Signon using Google OAuth
+Usa Sammapun, Kasetsart University
+____________________________________________________________________________
+
+
+
+
+I.  Create a OAuth 2.0 Client IDs
+
+
+Step 1 — Open Google Cloud Console
+
+
+1. Log on to your @ku.th account
+2. Goto:
+   * https://console.cloud.google.com 
+
+
+Step 2 — Create a New Project
+
+
+3. Click ku.th at the top of the page
+
+
+  
+
+
+
+4. Click “New Project”
+  
+
+
+
+5. Add your project information. Choose Location as ku.th.
+  
+
+
+
+6. After the project is finished creating, you will see a notification. Click “Select Project”
+  
+
+
+
+
+
+Step 3 — Enable “Google Identity Services” API
+
+
+7. On the dashboard page, click “Go to APIs overview”
+  
+
+
+
+If you see a below page instead, click “APIs and Services”
+  
+
+
+
+
+
+8. Choose “Credential” on the left menu 
+  
+
+
+
+9. Click “Create credentials”
+  
+
+
+
+10. Choose “OAuth client ID”
+  
+
+
+
+11. We need to configure consent screen first
+  
+
+
+
+12. Get started
+  
+
+
+
+13. Add any app name and use your email as a user support email 
+  
+
+
+
+14. Audience: choose “Internal”
+  
+
+
+
+15. Add a contact email. Click Next and Create
+  
+
+
+
+
+
+Step 4 — Create OAuth 2.0 Credentials
+
+
+16. Create OAuth client
+  
+
+
+
+17. Choose “Web application” as Application type
+   * Choose any application name
+  
+
+
+
+Step 5 — Configure Authorized JavaScript Origins
+
+
+18. Add “Authorized JavaScript origins”
+   * https://localhost:3001 
+   * For redirect URIs, don’t need to add anything
+   * Then, click Create
+  
+
+
+
+Step 7 — Client ID
+
+
+19. You’ll get a popup with your Google Client ID. Copy this Client ID and save it somewhere. We’ll use it in our frontend and backend.
+  
+
+
+
+
+
+II.  Flow between frontend and backend
+
+
+
+
+[Frontend React/Vite]
+     |
+     | 1. User clicks "Login with Google"
+     v
+Google OAuth Login Page
+     |
+     | 2. Google returns credential (ID token) to frontend
+     |
+[Frontend] --- send ID token ---> [Spring Boot Backend]
+     |
+     | 3. Backend verifies ID token & creates secure session cookie
+     v
+[Backend sets HttpOnly cookie: ]
+     |
+     | 4. Authenticated requests automatically include HttpOnly cookie
+     v
+[ /api/restaurants ]
+	
+
+
+
+III.  Change Backend Authentication to Allow Google OAuth 
+
+
+20. Add a new dependency to the pom.xml file. 
+   * Don’t forget to sync your project pom.xml file.
+
+
+<dependency>
+   <groupId>com.google.api-client</groupId>
+   <artifactId>google-api-client</artifactId>
+   <version>2.9.2</version>
+   <scope>compile</scope>
+</dependency>
+	
+
+
+
+21. Add a new DTO
+
+
+package ku.restaurant.dto;
+
+
+public class GoogleAuthRequest {
+   private String credential;
+
+
+   public String getCredential() {
+       return credential;
+   }
+
+
+   public void setCredential(String credential) {
+       this.credential = credential;
+   }
+}
+	
+
+
+
+
+
+22. Add another POST mapping for logging in with Google OAuth. The path will be /api/auth/google
+   * If this is the first time logging in, we also create a new user and save to the database
+      * You should modify a User entity to add a “provider” field to specify which OAuth service you’re using.
+   * If successfully logged in, we extract an email and use it as a username to create our usual JWT token and set it to a cookie.
+      * This is a best practice, so that we don’t have to save Google credential token in the cookie on the client side.
+      * It also allows both login method to use the same process
+
+
+import org.springframework.beans.factory.annotation.Value;
+
+
+import com.google.api.client.googleapis.auth.oauth2.GoogleIdToken;
+import com.google.api.client.googleapis.auth.oauth2.GoogleIdTokenVerifier;
+import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.api.client.json.gson.GsonFactory;
+
+
+import ku.restaurant.dto.GoogleAuthRequest;
+import ku.restaurant.entity.User;
+
+
+import java.util.Collections;
+
+
+@RestController
+@RequestMapping("/api/auth")
+public class AuthenticationController {
+
+
+   @Value("${google.clientId}")
+   private String googleClientId;
+
+
+   // . . . code . . .
+
+
+   @PostMapping("/google")
+   public ResponseEntity<?> loginWithGoogle(@RequestBody GoogleAuthRequest request) throws Exception {
+
+
+       GoogleIdTokenVerifier verifier = new GoogleIdTokenVerifier.Builder(
+               new NetHttpTransport(),
+               new GsonFactory()
+       ).setAudience(Collections.singletonList(googleClientId))
+               .build();
+
+
+       GoogleIdToken idToken = verifier.verify(request.getCredential());
+
+
+       if (idToken == null) {
+           return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Invalid token");
+       }
+
+
+       String email = idToken.getPayload().getEmail();
+       String name = (String) idToken.getPayload().get("name");
+
+
+       User user = userService.findOrCreateGoogleUser(email, name);
+       String token = jwtUtils.generateToken(user.getUsername());
+
+
+       // Create session cookie
+       ResponseCookie cookie =      
+           ResponseCookie.from(SecurityConfig.AUTH_COOKIE_NAME, token)
+               .httpOnly(true)
+               .secure(true)
+               .sameSite("Strict")
+               .path("/")
+               .maxAge(60 * 60)         // 1 hour
+               .build();
+
+
+       return ResponseEntity.ok()
+               .header(HttpHeaders.SET_COOKIE, cookie.toString())
+               .body(Map.of(
+                       "message", "Successfully logged in using Google"
+               ));
+   }
+
+
+   // . . . code . . .
+}
+	
+
+
+
+23. Add a method to find a user, or if the user does not exist, create a user. Use email as a username.
+   * Spring user class requires non-empty password, so we assign any password because it is not used with Google OAuth Login
+
+
+@Service
+public class UserService {
+
+
+   // . . . code . . .
+
+
+   public User findOrCreateGoogleUser(String email, String name) {
+       User user = userRepository.findByUsername(email);
+       if (user == null) {
+           User dao = new User();
+           dao.setUsername(email);
+           dao.setName(name);
+           dao.setPassword(encoder.encode("NO_PASSWORD"));
+           dao.setRole("ROLE_USER");
+           dao.setCreatedAt( Instant.now() );
+           user = userRepository.save(dao);
+       }
+       return user;
+   }
+}
+
+
+	
+
+
+
+24. Add a property to application.properties file, using an environment variable.
+
+
+google.clientId=${GOOGLE_CLIENT_ID}
+	
+
+
+
+25. Add the new environment variable to the .env file.
+   * Use your own Google Client ID here.
+
+
+GOOGLE_CLIENT_ID=YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com
+	
+
+26. Run your application
+
+
+IV.  Change Frontend 
+
+
+27. Install a google-one-tap library
+
+
+npm install google-one-tap
+	
+
+28. Add a components folder/ and a GoogleLoginButton.jsx in that folder.
+
+
+restaurant-frontend/
+  src/
+    api/
+      axios.js
+    components/
+      GoogleLoginButton.jsx
+    pages/
+      Login.jsx
+      Register.jsx
+      Restaurant.jsx
+    App.jsx
+    main.jsx
+  index.html
+  vite.config.js
+
+
+	
+
+29. GoogleLoginButton.jsx
+   * Use your own Google Client ID here.
+   * (You should put it in an .env file or use a secret management tool.)
+
+
+import { useEffect, useRef } from "react";
+import api from "../api/axios";
+import { useNavigate } from "react-router-dom";
+
+
+// should put it in .env
+const GOOGLE_CLIENT_ID = "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com";
+
+
+export default function GoogleLoginButton() {
+  const buttonRef = useRef(null);
+  const navigate = useNavigate();
+
+
+  useEffect(() => {
+    if (!window.google || !buttonRef.current) return;
+
+
+    window.google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      callback: handleCredentialResponse,
+    });
+
+
+    window.google.accounts.id.renderButton(buttonRef.current, {
+      theme: "outline",
+      size: "large",
+      text: "continue_with",
+      shape: "rectangular",
+      width: 240,
+    });
+  }, []);
+
+
+  const handleCredentialResponse = async (response) => {
+    try {
+      console.log("Google Response:", response);
+
+
+      // response.credential is a JWT (Google ID token)
+      const googleIdToken = response.credential;
+
+
+      await api.post("/api/auth/google",
+        { 
+            credential: googleIdToken
+        });
+
+
+      console.log("Logged in via Google");
+      navigate("/restaurant"); // redirect after login
+
+
+    } catch (err) {
+      console.error("Google login failed", err);
+    }
+  };
+
+
+  return <div ref={buttonRef}></div>;
+}
+	
+
+30. Update the Login.jsx file
+
+
+import { useState } from "react";
+import api from "../api/axios";
+import { useNavigate } from "react-router-dom";
+import GoogleLoginButton from "../components/GoogleLoginButton";
+
+
+export default function Login() {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const navigate = useNavigate();
+
+
+  async function handleLogin(e) {
+    e.preventDefault();
+
+
+    try {
+      const res = await api.post("/api/auth/login", {
+        username,
+        password,
+      });
+
+
+      console.log("Login OK", res.data);
+      navigate("/restaurant"); // redirect after login
+    } catch (err) {
+      console.error("Login error:", err);
+      alert("Invalid login");
+    } 
+  }
+
+
+  return (
+    <div style={{ padding: 20 }}>
+      <h2>Login</h2>
+      <form onSubmit={handleLogin}>
+        <input
+          type="text"
+          placeholder="username"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          required
+        /><br/>
+        
+        <input
+          type="password"
+          placeholder="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          required
+        /><br/>
+
+
+        <button type="submit">Login</button>
+      </form>
+
+
+      <h2>Google Login</h2>
+        <GoogleLoginButton />
+    </div>
+  );
+}
+	
+
+
+
+31. Update the index.html file
+
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <title>restaurant-frontend</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+	
+
+
+
+32. Run your frontend app
+
+
+npm run dev
+	
+
+33. Use Firefox as your browser. Goto https://localhost:3001/login 
+
+
+  
+
+
+
+
+
+34. You will get a redirect to Google asking if you allow this app to use Google login
+
+
+
+
+
+
+35. Then, a sign in page.
+
+
+  
+
+
+
+36. When logged in successfully, you will see a restaurant page with your email address.\
+
+
+  
+
+
+
+
+
+37. Try logging out and signing in again.
